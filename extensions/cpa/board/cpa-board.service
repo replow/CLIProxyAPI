@@ -1,0 +1,30 @@
+[Unit]
+Description=CPA model analytics - read-only usage subscriber
+After=cliproxyapi.service
+[Service]
+User=cpa-board
+Group=cpa-board
+EnvironmentFile=/etc/cliproxyapi/management.env
+ExecStart=/usr/bin/python3 -I -B /opt/cpa-board/collector.py
+Restart=always
+RestartSec=6s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/cpa-board
+InaccessiblePaths=/var/lib/cliproxyapi
+MemoryMax=96M
+[Install]
+WantedBy=multi-user.target

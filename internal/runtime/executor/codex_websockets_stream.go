@@ -1102,6 +1102,7 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 		return nil, err
 	}
 	helps.FinalizePayloadDoc(ctx, doc)
+	helps.KeyCodexTools(ctx, doc)
 	body := doc.Bytes()
 	if errMarker := helps.ValidateCodexSessionInstructionMarker(body, from); errMarker != nil {
 		return nil, errMarker

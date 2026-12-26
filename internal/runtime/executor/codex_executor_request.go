@@ -329,6 +329,7 @@ func (e *CodexExecutor) prepareCodexHTTPRequestDocWithInputItems(ctx context.Con
 		helps.SanitizeCodexInputItemIDsDoc(doc)
 	}
 	helps.FinalizePayloadDoc(ctx, doc)
+	helps.KeyCodexTools(ctx, doc)
 	if errMarker := helps.ValidateCodexSessionInstructionMarkerDoc(doc, from); errMarker != nil {
 		return nil, errMarker
 	}

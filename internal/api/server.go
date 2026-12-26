@@ -274,6 +274,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	engine.Use(s.exampleAPIKeySafeModeMiddleware())
 
 	// Setup routes
+	s.initKeys()
 	s.setupRoutes()
 
 	// Apply additional router configurators from options

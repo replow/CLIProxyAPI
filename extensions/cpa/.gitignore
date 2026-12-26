@@ -1,0 +1,10 @@
+*.env
+*.db*
+*.log
+*.sock
+key-rules.json*
+config.yaml
+management.html
+__pycache__/
+images/
+auth/

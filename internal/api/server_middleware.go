@@ -515,6 +515,17 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 		}
 
 		result, err := manager.Authenticate(c.Request.Context(), c.Request)
+		result, policy := scopedAuth(c, result)
+		if result == nil && err == nil && keyDB.server != nil {
+			failKey(c, 401, "需要有效的 API 密钥")
+			return
+		}
+		if policy != nil {
+			if !authorizeKey(c, policy) {
+				return
+			}
+			err = nil
+		}
 		if err == nil {
 			if result != nil {
 				c.Set("userApiKey", result.Principal)

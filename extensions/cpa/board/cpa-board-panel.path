@@ -1,0 +1,7 @@
+[Unit]
+Description=Reapply model analytics on CPA panel updates
+[Path]
+PathChanged=/var/lib/cliproxyapi/static/management.html
+Unit=cpa-board-panel.service
+[Install]
+WantedBy=multi-user.target

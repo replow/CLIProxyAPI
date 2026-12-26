@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyscope"
 	"maps"
 	"math/rand/v2"
 	"net/http"
@@ -142,6 +143,7 @@ type requiredAuthKindContextKey struct{}
 type credentialPolicyContextKey struct{}
 
 type authSelectionEligibility struct {
+	scope                     *keyscope.Rule
 	decisions                 bool
 	requiredKind              string
 	credentialPolicy          string
@@ -202,6 +204,7 @@ func (m *Manager) HasImageGenerationEnabledOverride() bool {
 
 func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
 	eligibility := authSelectionEligibility{
+		scope:                     keyscope.From(ctx),
 		decisions:                 opts.SourceFormat == translator.FormatOpenAIDecisions,
 		disallowFreeAuth:          disallowFreeAuthFromMetadata(opts.Metadata),
 		requireImageGeneration:    requireImageGenerationFromMetadata(opts.Metadata),
@@ -226,6 +229,9 @@ func (e authSelectionEligibility) disallowsForImageGeneration(auth *Auth) bool {
 
 func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if auth == nil {
+		return false
+	}
+	if !e.scope.Account(auth.Provider, auth.ID) {
 		return false
 	}
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {

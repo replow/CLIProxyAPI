@@ -2,7 +2,9 @@ package helps
 
 import (
 	"context"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyscope"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -167,7 +169,17 @@ func WithPayloadFinalizer(ctx context.Context, finalize PayloadFinalizer) contex
 }
 
 // FinalizePayload runs immediately before serialization or transport framing.
-func FinalizePayload(ctx context.Context, body []byte) []byte {
+func FinalizePayload(ctx context.Context, body []byte) (out []byte) {
+	if r := keyscope.From(ctx); r != nil {
+		defer func() {
+			tools := ojson.GetBytesNoCopy(out, "tools").Array()
+			for i := len(tools) - 1; i >= 0; i-- {
+				if blockedImage(r, tools[i]) {
+					out, _ = ojson.DeleteBytes(out, "tools."+strconv.Itoa(i))
+				}
+			}
+		}()
+	}
 	if ctx == nil {
 		return body
 	}
@@ -181,6 +193,16 @@ func FinalizePayload(ctx context.Context, body []byte) []byte {
 // mutating doc in place and recording which payload paths matched Payload.Override
 // and Payload.Filter rules during this single rule-engine pass.
 func FinalizePayloadDoc(ctx context.Context, doc *ojson.Doc) {
+	if r := keyscope.From(ctx); r != nil && doc != nil {
+		defer func() {
+			tools := doc.Get("tools").Array()
+			for i := len(tools) - 1; i >= 0; i-- {
+				if blockedImage(r, tools[i]) {
+					_ = doc.Delete("tools." + strconv.Itoa(i))
+				}
+			}
+		}()
+	}
 	if doc == nil || ctx == nil {
 		return
 	}
@@ -304,4 +326,61 @@ func payloadOverriddenPaths(ctx context.Context) (string, []string) {
 	paths := append([]string(nil), state.overriddenPaths...)
 	state.mu.RUnlock()
 	return root, paths
+}
+
+func blockedImage(r *keyscope.Rule, t ojson.Result) bool {
+	if r.NoImage() && keyscope.IsImage(t.Get("type").String(), t.Get("name").String()) {
+		return true
+	}
+	if t.Get("type").String() != "image_generation" {
+		return false
+	}
+	m := t.Get("model").String()
+	if m == "" {
+		m = "gpt-image-2"
+	}
+	return !r.Model(m)
+}
+
+// Apply after the global payload rules, including rules that append hosted tools.
+func KeyCodexTools(ctx context.Context, doc *ojson.Doc) {
+	r := keyscope.From(ctx)
+	if r == nil || doc == nil || r.DirectImage {
+		return
+	}
+	tools := doc.Get("tools").Array()
+	hasSearch, hasImage := false, false
+	remove := []int{}
+	for i, tool := range tools {
+		t := tool.Get("type").String()
+		if keyscope.IsSearch(t) {
+			if r.NoSearch() || hasSearch {
+				remove = append(remove, i)
+			} else {
+				hasSearch = true
+			}
+		}
+		if keyscope.IsImage(t, tool.Get("name").String()) {
+			if hasImage && t == "image_generation" {
+				remove = append(remove, i)
+			}
+			hasImage = true
+		}
+	}
+	for i := len(remove) - 1; i >= 0; i-- {
+		_ = doc.Delete("tools." + strconv.Itoa(remove[i]))
+	}
+	if !r.ChatRequest {
+		return
+	}
+	choice := doc.Get("tool_choice")
+	if choice.Exists() && choice.String() != "auto" {
+		return
+	}
+	if r.CodexSearch != nil && *r.CodexSearch && !hasSearch {
+		_ = doc.SetRaw("tools.-1", `{"type":"web_search"}`)
+	}
+	if r.ChatImage != nil && *r.ChatImage && !r.NoImage() && !hasImage && strings.HasPrefix(doc.Get("model").String(), "gpt-") {
+		_ = doc.SetRaw("tools.-1", `{"type":"image_generation","output_format":"png"}`)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyscope"
 	"io"
 	"maps"
 	"net/http"
@@ -1897,7 +1898,16 @@ func unwrapBootstrapSyncError(err error) error {
 	return nil
 }
 
-func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (selected *Auth, selectedExecutor ProviderExecutor, selectedProvider string, selectedError error) {
+	defer func() {
+		if selected != nil && !keyscope.From(ctx).Account(selected.Provider, selected.ID) {
+			selected = nil
+			selectedExecutor = nil
+			selectedProvider = ""
+			selectedError = &Error{Code: "key_scope", Message: "account outside authorized scope", HTTPStatus: 403}
+		}
+	}()
+
 	if committedID := committedAntigravityCredentialID(ctx); committedID != "" {
 		if pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata); pinned != "" && pinned != committedID {
 			return nil, nil, "", antigravityCredentialReplayError()

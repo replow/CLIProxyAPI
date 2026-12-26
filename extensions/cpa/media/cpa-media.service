@@ -1,0 +1,22 @@
+[Unit]
+Description=CPA Responses image display
+After=cliproxyapi.service
+[Service]
+EnvironmentFile=/etc/cliproxyapi/media.env
+WorkingDirectory=/var/lib/cpa-media
+ExecStart=/usr/bin/node /opt/cpa-media/media.js
+User=cpa-media
+Group=cpa-media
+UMask=0077
+Restart=always
+RestartSec=2
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cpa-media
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+MemoryMax=256M
+[Install]
+WantedBy=multi-user.target
