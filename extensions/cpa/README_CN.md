@@ -32,12 +32,23 @@ CGO_ENABLED=1 go build -o cli-proxy-api ./cmd/server
 
 允许使用 Codex 的 gpt-6.3-astra 的受限密钥可以通过 `POST /v1/files` 上传视频。文件归上传者所有，只有该密钥可以删除自己的文件。
 
+### 按 API Key 设置美元额度
+
+在密钥编辑页填写累计使用额度，单位为 USD，最多 6 位小数。留空或填 0 表示不限。仅限额开启期间记账，暂停限额、修改配置或重启进程都不会重置已用金额。例如总额为 10 美元，已用 8 美元，再增加 5 美元时将总额调整到 15 美元。
+
+- 启用自动价格同步，并确保 CPA 可读 `/var/lib/cpa-pricing/prices.json`。限额密钥使用 HTTP 或 SSE 调用有公开单价的模型。无法定价时返回 403。
+- 服务为估算输入和请求中指定的最大输出预留费用。总额用尽或剩余金额不足以预留时返回 429。请求结束后释放未使用的预留。上游实报费用优先，包括明确的零费用。缺少实报时按 Token 单价估算，成功但无用量回报时只估算输入。
+- 上游结算、媒体、工具调用及未指定输出上限的请求可能超过预留。已开始的响应会继续执行。该功能用于用量管理，无法保证上游实际账单始终低于限额。
+- 账本在 `CPA_RULES_FILE` 对应路径后追加 `.usd.json`，只存密钥摘要与累计金额，须与规则文件一起保护、备份和迁移。单实例使用，避免多进程同时写入。账本读写异常时暂停限额请求。
+
 ### 管理面板和模型分析
 
 - 将 board 目录部署到 /opt/cpa-board，安装其中的 systemd 单元。示例假设原管理面板在 /var/lib/cliproxyapi/static/management.html。准备 /var/www/cpa-board 并授予 cliproxyapi 用户写权限。
 - 启动 cpa-board-panel.service 生成管理页面，启用 cpa-board-panel.path 跟踪上游页面变化。扩展依赖对应版本的前端组件。若上游压缩代码改变，请检查 integrate.py 并重新适配，生成失败时 Nginx 会回退到原版面板。
 - 为 cpa-board 账号建立 /var/lib/cpa-board/private 和 /var/lib/cpa-board/summary。仅 summary 需要 Nginx 可读。在 /etc/cliproxyapi/management.env 设置 MANAGEMENT_PASSWORD，限制文件读取权限。启用用量统计，启动 cpa-board.service 收集按小时聚合的模型用量。费用优先使用上游实报 USD，包含明确上报的零费用。
 - 在同域 HTTPS 虚拟主机中引入 board/analytics.nginx，保留 CPA 的管理 API 反代。需要 Nginx auth_request 模块。分析页面为 `/management.html#/model-analysis`。
+
+在模型调用分析页选择 API Key 后，费用、Token、调用趋势、扇形图、排行和模型明细使用同一个筛选条件。名称与密钥管理页一致。统计数据库只保存密钥的摘要前缀和聚合计数。分密钥数据从启用新版采集器开始记录，旧汇总仅在全部密钥中显示。看板统计包含不限额期间的使用量，时间范围和额度账本不同。
 
 ### 自动同步模型价格
 
