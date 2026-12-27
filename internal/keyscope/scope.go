@@ -9,6 +9,8 @@ import (
 )
 
 type Rule struct {
+	TPM                         int64
+	Budget                      *Reservation `json:"-"`
 	ChatImage, CodexSearch      *bool
 	DirectImage, ChatRequest    bool `json:"-"`
 	ID, Name, Hint, Mode        string

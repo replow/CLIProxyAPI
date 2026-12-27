@@ -21,7 +21,7 @@ import (
 
 var keyDB = struct {
 	sync.RWMutex
-	rules  map[string]keyscope.Rule
+	rules  map[string]managedRule
 	server *Server
 	path   string
 }{}
@@ -32,7 +32,7 @@ func (s *Server) initKeys() {
 		return
 	}
 	b, e := os.ReadFile(path)
-	var rules map[string]keyscope.Rule
+	var rules map[string]managedRule
 	if e != nil || json.Unmarshal(b, &rules) != nil || rules == nil {
 		panic("cannot load key rules")
 	}
@@ -40,15 +40,15 @@ func (s *Server) initKeys() {
 	keyDB.path = path
 	keyDB.rules = rules
 }
-func legacyRule(k string) keyscope.Rule {
+func legacyRule(k string) managedRule {
 	hint := "••••"
 	if len(k) > 9 {
 		hint += k[len(k)-5:]
 	}
-	return keyscope.Rule{ID: keyscope.Hash(k), Legacy: true, Hint: hint, Name: "原有密钥 " + hint, Enabled: true, Mode: "deny"}
+	return managedRule{Rule: keyscope.Rule{ID: keyscope.Hash(k), Legacy: true, Hint: hint, Name: "原有密钥 " + hint, Enabled: true, Mode: "deny"}}
 }
-func allKeys() map[string]keyscope.Rule {
-	out := map[string]keyscope.Rule{}
+func allKeys() map[string]managedRule {
+	out := map[string]managedRule{}
 	for _, k := range keyDB.server.getConfig().APIKeys {
 		r := legacyRule(k)
 		out[r.ID] = r
@@ -114,13 +114,23 @@ func keyAdmin(c *gin.Context) {
 				}
 			}
 		}
-		c.JSON(200, gin.H{"keys": rows, "accounts": accounts(nil), "nameRefs": refs})
+		tpmUsed, tpmPending := map[string]int64{}, map[string]int64{}
+		used := make(map[string]int)
+		for id, rule := range rows {
+			if rule.TPM > 0 {
+				tpmUsed[id], tpmPending[id] = keyscope.Tokens.Snapshot(id)
+			}
+			if rule.RPM > 0 {
+				used[id] = keyRPM.count(id)
+			}
+		}
+		c.JSON(200, gin.H{"tpmUsed": tpmUsed, "tpmPending": tpmPending, "rpmUsed": used, "keys": rows, "accounts": accounts(nil), "nameRefs": refs})
 		return
 	}
 	var in struct {
 		Action string
 		Secret string
-		Rule   keyscope.Rule
+		Rule   managedRule
 	}
 	if json.NewDecoder(io.LimitReader(c.Request.Body, 131072)).Decode(&in) != nil {
 		c.AbortWithStatus(400)
@@ -155,7 +165,7 @@ func keyAdmin(c *gin.Context) {
 		r.Hint = old.Hint
 		r.Revision++
 	}
-	next := map[string]keyscope.Rule{}
+	next := map[string]managedRule{}
 	for k, v := range keyDB.rules {
 		next[k] = v
 	}
@@ -171,6 +181,14 @@ func keyAdmin(c *gin.Context) {
 		old.Revision++
 		next[r.ID] = old
 	case "create", "save":
+		if r.TPM < 0 || r.TPM > keyscope.MaxTPM {
+			failKey(c, 400, "TPM 必须是 0 到 1000000000 之间的整数")
+			return
+		}
+		if r.RPM < 0 || r.RPM > maxKeyRPM {
+			failKey(c, 400, "RPM 必须是 0 到 1000000 之间的整数")
+			return
+		}
 		r.Name = strings.TrimSpace(r.Name)
 		if r.Name == "" || len(r.Name) > 180 || (r.Mode != "allow" && r.Mode != "deny") || (r.Mode == "allow" && len(r.Models) == 0) {
 			failKey(c, 400, "请填写名称并核对模型范围")
@@ -219,7 +237,7 @@ func randomKey() string {
 		}
 	}
 }
-func scopedAuth(c *gin.Context, native *sdkaccess.Result) (*sdkaccess.Result, *keyscope.Rule) {
+func scopedAuth(c *gin.Context, native *sdkaccess.Result) (*sdkaccess.Result, *managedRule) {
 	if keyDB.server == nil {
 		return native, nil
 	}
@@ -260,6 +278,13 @@ func authorizeKey(c *gin.Context, r *keyscope.Rule) bool {
 		}
 	}
 	path := c.Request.URL.Path
+	// The video store enforces caller ownership. Authorize staging only for
+	// keys with an eligible Codex Astra account. Never block owner cleanup.
+	if (path == "/v1/files" && c.Request.Method == http.MethodPost && models["gpt-6.3-astra"] == "codex") ||
+		(strings.HasPrefix(path, "/v1/files/") && c.Request.Method == http.MethodDelete) {
+		c.Request = c.Request.WithContext(keyscope.With(c.Request.Context(), r))
+		return true
+	}
 	if path == "/v1/models" && c.Request.Method == "GET" {
 		data := []gin.H{}
 		for m, p := range models {
@@ -314,7 +339,7 @@ func authorizeKey(c *gin.Context, r *keyscope.Rule) bool {
 			}
 			seen[name] = true
 		}
-		req.Body = io.NopCloser(bytes.NewReader(b))
+		req.Body = &replayBody{Reader: bytes.NewReader(b), raw: b}
 	}
 	model := thinking.ParseSuffix(body.Model).ModelName
 	if models[model] == "" {

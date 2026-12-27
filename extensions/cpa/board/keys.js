@@ -19,6 +19,9 @@ function CpaKeys(){
  async function save(Action,Rule){
   if(wait)return
   if(Action==='save'||Action==='create'){
+   if(!/^\d{1,7}$/.test(String(Rule.RPM||0))||Number(Rule.RPM)>1000000)return error('RPM 必须是 0 到 1,000,000 之间的整数')
+   if(!/^\d{1,10}$/.test(String(Rule.TPM||0))||Number(Rule.TPM)>1000000000)return error('TPM 必须是 0 到 1,000,000,000 之间的整数')
+   Rule={...Rule,RPM:Number(Rule.RPM||0),TPM:Number(Rule.TPM||0)}
    if(!Rule.Name.trim())return error('请填写密钥名称')
    if(Rule.Mode==='allow'&&!Rule.Models.length)return error('请至少选择一个允许使用的模型')
   }
@@ -48,8 +51,12 @@ function CpaKeys(){
  const alert=err?div('error-box',err):null
  const controls=(...children)=>h('div',{style:{display:'flex',alignItems:'center',flexWrap:'wrap',gap:8}},...children)
  const footer=(label,fn,danger=false)=>h(y.Fragment,null,btn('取消',close,'secondary','md'),btn(label,fn,danger?'danger':'primary','md',{loading:wait}))
+ function tokenStatus(r){
+  const pending=data?.tpmPending?.[r.ID]||0,used=data?.tpmUsed?.[r.ID]||0
+  return r.TPM>0?'TPM '+used.toLocaleString()+' / '+Number(r.TPM).toLocaleString()+(pending?'（预留 '+pending.toLocaleString()+'）':''):'TPM 不限'
+ }
  function row(r,i){
-  let tools=[r.ChatImage!==false&&canImage(r)&&'聊天生图',r.CodexSearch!==false&&eligible(r).some(a=>a.Provider==='codex')&&'Codex 搜索'].filter(Boolean)
+  let tools=[r.RPM>0?'RPM '+(data?.rpmUsed?.[r.ID]||0).toLocaleString()+' / '+r.RPM.toLocaleString():'RPM 不限',tokenStatus(r),r.ChatImage!==false&&canImage(r)&&'聊天生图',r.CodexSearch!==false&&eligible(r).some(a=>a.Provider==='codex')&&'Codex 搜索'].filter(Boolean)
   return h('li',{key:r.ID,className:Q.apiKeyRow},
     h('span',{className:Q.apiKeyIndex},'#',i+1),
     h('div',{style:{minWidth:0,paddingBlock:5,overflowWrap:'anywhere'}},
@@ -74,6 +81,14 @@ function CpaKeys(){
     !r.ID&&div('form-group',h('label',{htmlFor:'new-key-preview'},'API Key'),
      div(Q.apiKeyModalInputRow,h('input',{className:'input',id:'new-key-preview',value:preview,readOnly:true,autoComplete:'off',spellCheck:false,onFocus:e=>e.target.select()}),
      btn('随机生成',()=>generate(y_e()))),hint('sk- 加 32 位随机字母和数字，保存后生效。')),
+    div('form-group',h('label',{htmlFor:'key-rpm'},'每分钟请求上限（RPM）'),
+     h('input',{className:'input',id:'key-rpm',type:'text',inputMode:'numeric',autoComplete:'off',value:r.RPM??'',placeholder:'0 表示不限',disabled:wait,onChange:e=>patch({RPM:e.target.value})}),
+     hint('留空或填 0 表示不限。按此密钥最近 60 秒的请求数计算，所有模型共用额度。超限返回 429。'),
+     r.ID&&data?.keys?.[r.ID]?.RPM>0&&hint('最近 60 秒已用 '+(data.rpmUsed?.[r.ID]||0).toLocaleString()+' 次，刷新列表可更新。')),
+    div('form-group',h('label',{htmlFor:'key-tpm'},'每分钟 Token 上限（TPM）'),
+     h('input',{className:'input',id:'key-tpm',type:'text',inputMode:'numeric',autoComplete:'off',value:r.TPM??'',placeholder:'0 表示不限',disabled:wait,onChange:e=>patch({TPM:e.target.value})}),
+     hint('留空或填 0 表示不限。先预留估算输入和请求指定的最大输出，用完按上游总 Token 结算。未指定输出上限时只预留输入，实际消耗可能超出额度。'),
+     r.ID&&data?.keys?.[r.ID]?.TPM>0&&hint(tokenStatus(data.keys[r.ID])+' · 刷新列表可更新')),
     h(hT,{title:'密钥设置'},div(q.switchList,
      toggle('启用密钥',r.Enabled,Enabled=>patch({Enabled})),
      toggle('聊天生图',r.ChatImage!==false,ChatImage=>patch({ChatImage}),'允许 Codex 在对话中生成图片。直接调用图片接口仍按模型权限执行。'),
@@ -98,3 +113,4 @@ function CpaKeys(){
    draft?editor(draft):secret?h(YP,{label:'请立即复制并妥善保存，关闭后无法再次查看。',readOnly:true,value:secret,onFocus:e=>e.target.select()}):confirm?'确定'+(confirm.action==='delete'?'永久删除':'停用')+'「'+confirm.r.Name+'」？密钥将立即失效。':null,
    open&&alert))
 }
+

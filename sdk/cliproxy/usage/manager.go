@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyscope"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	log "github.com/sirupsen/logrus"
 )
@@ -839,6 +840,13 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		}
 	}
 	ctx = WithCapturedIdentity(ctx, record.APIKey, record.AccessProvider, record.IsNativeKey)
+	// Settle before asynchronous dispatch, independently of enabled usage plugins.
+	if ctx != nil && !record.Fail.StateOnly && GenerateEnabled(record.Generate) {
+		if policy := keyscope.From(ctx); policy != nil && policy.Budget != nil {
+			d := EnsureTokenBreakdownForProvider(record.Detail, record.Provider, record.ExecutorType)
+			policy.Budget.Report(d.TotalTokens)
+		}
+	}
 	if record.Detail.Measurements != nil {
 		record.Detail.Measurements = MeasurementsPtr(record.Detail.MeasurementSlice())
 	}

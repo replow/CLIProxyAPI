@@ -521,7 +521,22 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 			return
 		}
 		if policy != nil {
-			if !authorizeKey(c, policy) {
+			if !authorizeKey(c, &policy.Rule) {
+				return
+			}
+			input, ok := admitTokens(c, policy)
+			if !ok {
+				return
+			}
+			if policy.Budget != nil {
+				defer func() {
+					if c.IsAborted() || c.Writer.Status() >= 400 {
+						input = 0
+					}
+					policy.Budget.Finish(input)
+				}()
+			}
+			if !keyRPM.allow(c, policy) {
 				return
 			}
 			err = nil
