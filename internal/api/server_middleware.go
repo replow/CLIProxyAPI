@@ -524,6 +524,13 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 			if !authorizeKey(c, &policy.Rule) {
 				return
 			}
+			spend, allowed := admitUSD(c, policy)
+			if !allowed {
+				return
+			}
+			if spend != nil {
+				defer func() { spend.finish(!c.IsAborted() && c.Writer.Status() < 400) }()
+			}
 			input, ok := admitTokens(c, policy)
 			if !ok {
 				return

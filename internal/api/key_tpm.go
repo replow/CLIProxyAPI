@@ -109,6 +109,10 @@ type replayBody struct {
 func (*replayBody) Close() error { return nil }
 
 func requestEstimate(c *gin.Context) (int64, int64, bool) {
+	if m, ok := c.Get("keyRequestEstimate"); ok {
+		n := m.([2]int64)
+		return n[0], n[1], true
+	}
 	req := c.Request
 	if strings.HasPrefix(c.ContentType(), "multipart/") {
 		if req.MultipartForm == nil && req.ParseMultipartForm(8<<20) != nil {
@@ -130,9 +134,10 @@ func requestEstimate(c *gin.Context) (int64, int64, bool) {
 		if err != nil || !ojson.ValidBytes(b) {
 			return 0, 0, false
 		}
-		req.Body = io.NopCloser(bytes.NewReader(b))
+		req.Body = &replayBody{Reader: bytes.NewReader(b), raw: b}
 	}
 	in, out := estimateRequest(b)
+	c.Set("keyRequestEstimate", [2]int64{in, out})
 	return in, out, true
 }
 

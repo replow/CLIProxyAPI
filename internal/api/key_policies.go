@@ -10,6 +10,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"regexp"
@@ -35,6 +36,9 @@ func (s *Server) initKeys() {
 	var rules map[string]managedRule
 	if e != nil || json.Unmarshal(b, &rules) != nil || rules == nil {
 		panic("cannot load key rules")
+	}
+	if dollars.open(path+".usd.json") != nil {
+		dollars.blocked = true
 	}
 	keyDB.server = s
 	keyDB.path = path
@@ -124,7 +128,13 @@ func keyAdmin(c *gin.Context) {
 				used[id] = keyRPM.count(id)
 			}
 		}
-		c.JSON(200, gin.H{"tpmUsed": tpmUsed, "tpmPending": tpmPending, "rpmUsed": used, "keys": rows, "accounts": accounts(nil), "nameRefs": refs})
+		spent, reserved, blocked := dollars.snapshot()
+		for id := range spent {
+			if _, ok := rows[id]; !ok {
+				delete(spent, id)
+			}
+		}
+		c.JSON(200, gin.H{"usdUsed": spent, "usdPending": reserved, "usdBlocked": blocked, "tpmUsed": tpmUsed, "tpmPending": tpmPending, "rpmUsed": used, "keys": rows, "accounts": accounts(nil), "nameRefs": refs})
 		return
 	}
 	var in struct {
@@ -181,6 +191,10 @@ func keyAdmin(c *gin.Context) {
 		old.Revision++
 		next[r.ID] = old
 	case "create", "save":
+		if r.USD < 0 || r.USD > 1000000 || math.Abs(r.USD*1e6-math.Round(r.USD*1e6)) > 0.0002 || (r.USD > 0 && r.USD < 0.000001) {
+			failKey(c, 400, "美元额度须在 0 到 1,000,000 之间，最多 6 位小数")
+			return
+		}
 		if r.TPM < 0 || r.TPM > keyscope.MaxTPM {
 			failKey(c, 400, "TPM 必须是 0 到 1000000000 之间的整数")
 			return

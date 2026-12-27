@@ -15,6 +15,7 @@ import (
 type managedRule struct {
 	keyscope.Rule
 	RPM int
+	USD float64
 }
 
 const maxKeyRPM = 1000000

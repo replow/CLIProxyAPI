@@ -1,7 +1,8 @@
-"""Local CPA usage subscriber. Only hourly model counters are persisted."""
+"""Local CPA usage subscriber. Persist aggregate counters without raw keys, prompts or request IDs."""
 import datetime as dt
 import json
 import math
+import hashlib
 import os
 import re
 import socket
@@ -38,9 +39,30 @@ def setup(db):
         for table in ('series','history'):
             db.execute("CREATE TABLE IF NOT EXISTS "+table+"(at INTEGER, model TEXT, calls INTEGER, errors INTEGER, live INTEGER, known INTEGER, tokens INTEGER, input INTEGER, output INTEGER, cached INTEGER, usd REAL, priced INTEGER, PRIMARY KEY(at,model)) WITHOUT ROWID")
         db.execute("CREATE TABLE IF NOT EXISTS estimates(at INTEGER, model TEXT, calls INTEGER, usd REAL, PRIMARY KEY(at,model)) WITHOUT ROWID")
+        db.execute("""CREATE TABLE IF NOT EXISTS by_key(
+          kid TEXT,at INTEGER,model TEXT,calls INTEGER,errors INTEGER,live INTEGER,known INTEGER,
+          tokens INTEGER,input INTEGER,output INTEGER,cached INTEGER,usd REAL,priced INTEGER,
+          estimated INTEGER,estimate_usd REAL,PRIMARY KEY(kid,at,model)) WITHOUT ROWID""")
+        db.execute("CREATE INDEX IF NOT EXISTS key_time ON by_key(at)")
+        db.execute("INSERT OR IGNORE INTO meta VALUES('key_since',?)",(int(time.time()),))
         db.execute("INSERT OR IGNORE INTO meta VALUES('since',?)", (int(time.time()),))
 
 UPSERT = "INSERT INTO series VALUES(" + ",".join(["?"] * (len(FIELDS)+2)) + ") ON CONFLICT(at,model) DO UPDATE SET " + ",".join(f"{k}={k}+excluded.{k}" for k in FIELDS)
+
+KEY_FIELDS = FIELDS + ['estimated','estimate_usd']
+BY_KEY = ("INSERT INTO by_key VALUES(" + ",".join(["?"]*(len(KEY_FIELDS)+3)) +
+          ") ON CONFLICT(kid,at,model) DO UPDATE SET " +
+          ",".join(f"{k}={k}+excluded.{k}" for k in KEY_FIELDS))
+
+def key_id(event):
+    raw = event.get('api_key')
+    if not isinstance(raw,str) or not raw.strip():
+        return None
+    raw = raw.strip()
+    # Managed keys use a synthetic principal, legacy keys use their own value.
+    if re.fullmatch(r'managed-[0-9a-f]{14}',raw):
+        return raw[8:]
+    return hashlib.sha256(raw.encode()).hexdigest()[:14]
 
 PRICES = Path('/var/lib/cpa-pricing/prices.json')
 CATALOG = {}
@@ -120,6 +142,13 @@ def reload_prices(db,initial=False):
             money = estimate(price_for(model),inp,out,cached,aggregate=count>1)
             if money is not None:
                 db.execute(ESTIMATE,(at,model,count,money))
+        for kid,at,model,count,inp,out,cached in db.execute("""
+          SELECT kid,at,model,known,input,output,cached FROM by_key
+          WHERE at<? AND priced=0 AND estimated=0 AND known>0 AND known<=calls-errors AND input+output>0""",(end,)):
+            money=estimate(price_for(model),inp,out,cached,aggregate=count>1)
+            if money is not None:
+                db.execute("UPDATE by_key SET estimated=?,estimate_usd=? WHERE kid=? AND at=? AND model=?",
+                           (count,money,kid,at,model))
     STAMP = stamp
 
 
@@ -163,7 +192,8 @@ def record(db, o):
     # Scheduler retries with the same request id are counted once per model.
     # Keep identifiers in process memory only. No credentials, IPs or prompts on disk.
     key=o.get("request_id") or o.get("execution_id")
-    ident=(str(key)[:130],model) if key and key!="--------" else None
+    kid=key_id(o)
+    ident=(str(key)[:130],model,kid) if key and key!="--------" else None
     while RECENT and (len(RECENT)>16384 or next(iter(RECENT.values()))[0]<now-1800):
         RECENT.popitem(last=False)
     prev=RECENT.get(ident)
@@ -178,6 +208,10 @@ def record(db, o):
             db.execute(UPSERT,[prev[1],model]+[-x for x in prev[2]])
             if prev[3] is not None:
                 db.execute(ESTIMATE,(prev[1],model,-1,-prev[3]))
+        if kid:
+            if prev:
+                db.execute(BY_KEY,[kid,prev[1],model]+[-x for x in prev[2]]+[-int(prev[3] is not None),-(prev[3] or 0.)])
+            db.execute(BY_KEY,[kid,bucket,model]+counter+[int(money is not None),money or 0.])
         db.execute(UPSERT,[bucket,model]+counter)
         if money is not None:
             db.execute(ESTIMATE,(bucket,model,1,money))
@@ -196,10 +230,21 @@ def snapshot(db):
                     model,SUM(calls),SUM(usd) FROM estimates WHERE at>=? AND calls>0 GROUP BY span,model""",
                     (now-7200,cutoff)))
         rows = list(db.execute(query,(now-7200,cutoff)))
+        key_since=db.execute("SELECT val FROM meta WHERE key='key_since'").fetchone()[0]
+        per_key={}
+        sums=','.join('SUM('+k+')' for k in KEY_FIELDS)
+        for kid,span,model,*vals in db.execute(
+            "SELECT kid,CASE WHEN at<? THEN (at/3600)*3600 ELSE at END AS span,model,"+sums+
+            " FROM by_key WHERE at>=? GROUP BY kid,span,model HAVING SUM(calls)>0 ORDER BY kid,span,model",
+            (now-7200,cutoff)):
+            group=per_key.setdefault(kid,dict(rows=[],estimates=[]))
+            group['rows'].append([span,model]+vals[:-2])
+            if vals[-2]>0:
+                group['estimates'].append([span,model]+vals[-2:])
     models = {row[1] for row in rows}
     pricing = dict(sources={k:v['updated'] for k,v in CATALOG.items()},
                    rates={m:r for m in models if (r:=price_for(m))})
-    data=dict(version=1,updated=now,since=since,connected=ONLINE.is_set(),
+    data=dict(version=1,byKey=per_key,keySince=key_since,updated=now,since=since,connected=ONLINE.is_set(),
               fields=['at','model']+FIELDS,rows=rows,estimates=estimates,pricing=pricing)
     tmp=None
     try:
@@ -219,7 +264,7 @@ def publish():
         try:
             if time.time()-last_trim>3600:
                 with db:
-                    for table in ('series','history','estimates'):
+                    for table in ('series','history','estimates','by_key'):
                         db.execute("DELETE FROM "+table+" WHERE at<?",(int(time.time())-32*86400,))
                 last_trim=time.time()
             reload_prices(db)

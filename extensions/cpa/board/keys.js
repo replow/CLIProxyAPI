@@ -21,7 +21,8 @@ function CpaKeys(){
   if(Action==='save'||Action==='create'){
    if(!/^\d{1,7}$/.test(String(Rule.RPM||0))||Number(Rule.RPM)>1000000)return error('RPM 必须是 0 到 1,000,000 之间的整数')
    if(!/^\d{1,10}$/.test(String(Rule.TPM||0))||Number(Rule.TPM)>1000000000)return error('TPM 必须是 0 到 1,000,000,000 之间的整数')
-   Rule={...Rule,RPM:Number(Rule.RPM||0),TPM:Number(Rule.TPM||0)}
+   if(!/^(?:\d{1,7}(?:\.\d{0,6})?|\.\d{1,6})$/.test(String(Rule.USD||0))||Number(Rule.USD)>1000000)return error('美元额度为 0 到 1,000,000，最多 6 位小数')
+   Rule={...Rule,USD:Number(Rule.USD||0),RPM:Number(Rule.RPM||0),TPM:Number(Rule.TPM||0)}
    if(!Rule.Name.trim())return error('请填写密钥名称')
    if(Rule.Mode==='allow'&&!Rule.Models.length)return error('请至少选择一个允许使用的模型')
   }
@@ -55,8 +56,15 @@ function CpaKeys(){
   const pending=data?.tpmPending?.[r.ID]||0,used=data?.tpmUsed?.[r.ID]||0
   return r.TPM>0?'TPM '+used.toLocaleString()+' / '+Number(r.TPM).toLocaleString()+(pending?'（预留 '+pending.toLocaleString()+'）':''):'TPM 不限'
  }
+ function dollarStatus(r){
+  const spent=data?.usdUsed?.[r.ID]||0,held=data?.usdPending?.[r.ID]||0
+  const money=n=>'$'+Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:10})
+  if(!Number(r.USD))return spent?'USD 不限 · 已计 '+money(spent):'USD 不限'
+  if(data?.usdBlocked)return '美元账本异常，已暂停限额密钥'
+  return '已用 '+money(spent)+' / '+money(r.USD)+(held?' · 预留 '+money(held):'')+' · '+(spent>=Number(r.USD)?'额度已用尽':'可用 '+money(Math.max(0,r.USD-spent-held)))
+ }
  function row(r,i){
-  let tools=[r.RPM>0?'RPM '+(data?.rpmUsed?.[r.ID]||0).toLocaleString()+' / '+r.RPM.toLocaleString():'RPM 不限',tokenStatus(r),r.ChatImage!==false&&canImage(r)&&'聊天生图',r.CodexSearch!==false&&eligible(r).some(a=>a.Provider==='codex')&&'Codex 搜索'].filter(Boolean)
+  let tools=[r.RPM>0?'RPM '+(data?.rpmUsed?.[r.ID]||0).toLocaleString()+' / '+r.RPM.toLocaleString():'RPM 不限',tokenStatus(r),dollarStatus(r),r.ChatImage!==false&&canImage(r)&&'聊天生图',r.CodexSearch!==false&&eligible(r).some(a=>a.Provider==='codex')&&'Codex 搜索'].filter(Boolean)
   return h('li',{key:r.ID,className:Q.apiKeyRow},
     h('span',{className:Q.apiKeyIndex},'#',i+1),
     h('div',{style:{minWidth:0,paddingBlock:5,overflowWrap:'anywhere'}},
@@ -89,6 +97,11 @@ function CpaKeys(){
      h('input',{className:'input',id:'key-tpm',type:'text',inputMode:'numeric',autoComplete:'off',value:r.TPM??'',placeholder:'0 表示不限',disabled:wait,onChange:e=>patch({TPM:e.target.value})}),
      hint('留空或填 0 表示不限。先预留估算输入和请求指定的最大输出，用完按上游总 Token 结算。未指定输出上限时只预留输入，实际消耗可能超出额度。'),
      r.ID&&data?.keys?.[r.ID]?.TPM>0&&hint(tokenStatus(data.keys[r.ID])+' · 刷新列表可更新')),
+    div('form-group',h('label',{htmlFor:'key-usd'},'累计使用额度（USD）'),
+     h('input',{className:'input',id:'key-usd',type:'text',inputMode:'decimal',autoComplete:'off',value:r.USD??'',placeholder:'0 表示不限',disabled:wait,onChange:e=>patch({USD:e.target.value})}),
+     hint('限额期间累计扣费。留空或填 0 暂停限额，已用金额保留。调高总额即可追加额度。'),
+     hint('优先采用上游费用，其余按公开价格估算。限额密钥无法使用无报价模型。未限制输出时，实际费用可能超过预留。'),
+     r.ID&&hint(dollarStatus(data.keys[r.ID]))),
     h(hT,{title:'密钥设置'},div(q.switchList,
      toggle('启用密钥',r.Enabled,Enabled=>patch({Enabled})),
      toggle('聊天生图',r.ChatImage!==false,ChatImage=>patch({ChatImage}),'允许 Codex 在对话中生成图片。直接调用图片接口仍按模型权限执行。'),
@@ -113,4 +126,3 @@ function CpaKeys(){
    draft?editor(draft):secret?h(YP,{label:'请立即复制并妥善保存，关闭后无法再次查看。',readOnly:true,value:secret,onFocus:e=>e.target.select()}):confirm?'确定'+(confirm.action==='delete'?'永久删除':'停用')+'「'+confirm.r.Name+'」？密钥将立即失效。':null,
    open&&alert))
 }
-

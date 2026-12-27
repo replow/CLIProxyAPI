@@ -842,6 +842,9 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 	ctx = WithCapturedIdentity(ctx, record.APIKey, record.AccessProvider, record.IsNativeKey)
 	// Settle before asynchronous dispatch, independently of enabled usage plugins.
 	if ctx != nil && !record.Fail.StateOnly && GenerateEnabled(record.Generate) {
+		if observer, ok := ctx.Value(costObserverKey{}).(func(Record)); ok {
+			observer(record)
+		}
 		if policy := keyscope.From(ctx); policy != nil && policy.Budget != nil {
 			d := EnsureTokenBreakdownForProvider(record.Detail, record.Provider, record.ExecutorType)
 			policy.Budget.Report(d.TotalTokens)
@@ -948,3 +951,19 @@ func StartDefault(ctx context.Context) { DefaultManager().Start(ctx) }
 
 // StopDefault stops the default manager's dispatcher.
 func StopDefault() { DefaultManager().Stop() }
+
+// Cost observers run synchronously before the asynchronous usage queue.
+type costObserverKey struct{}
+
+func WithCostObserver(ctx context.Context, report func(Record)) context.Context {
+	return context.WithValue(ctx, costObserverKey{}, report)
+}
+
+// InheritCostObserver carries billing across detached handler contexts without
+// inheriting cancellation or unrelated request values.
+func InheritCostObserver(dst, src context.Context) context.Context {
+	if fn, ok := src.Value(costObserverKey{}).(func(Record)); ok && fn != nil {
+		return WithCostObserver(dst, fn)
+	}
+	return dst
+}

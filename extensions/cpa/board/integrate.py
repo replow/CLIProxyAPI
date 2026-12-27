@@ -21,10 +21,21 @@ def combine(stock):
     stock=stock.replace(nav[0],nav[0]+',{path:"/key-manager",label:"API 密钥",meta:"生成密钥与分配模型权限",icon:'+keysvg+'}')
     script=(ROOT/'board.js').read_text().replace("__BOARD_STYLE__",json.dumps((ROOT/'board.css').read_text(),ensure_ascii=False))
     if '</script' in script.lower() or 'customElements.define("cpa-model-board"' not in script: raise ValueError("Unexpected script")
-    body='\n;('+script.strip()+')((signal)=>'+client+'.get("/observability/model-board",{signal,timeout:12000}));\n'
+    body='\n;('+script.strip()+')((signal)=>'+client+'.get("/observability/model-board",{signal,timeout:12000}),cpaBoardKeys);\n'
     assert stock.count('i9=48,__e=')==1 and 'function r9(' in stock and 'function y_e()' in stock
     stock=stock.replace('i9=48,__e=','i9=32,__e=')
     keys=(ROOT/'keys.js').read_text()
+    keys+="""
+async function cpaBoardKeys(signal){
+ const base=Oh.getState().apiBase
+ const data=await W.get('/key-policies',{params:{nameBase:base},signal,timeout:8000})
+ const names=r9(base)
+ return Object.values(data.keys).map(r=>{
+   const name=(r.Legacy&&names?.[data.nameRefs?.[r.ID]])||r.Name
+   return [r.ID.slice(0,14),name+(name.endsWith(r.Hint)?'':' · '+r.Hint)]
+ })
+}
+"""
     assert '</script' not in keys.lower()
     for anchor in ['function S9({title:', 'function YP({label:', 'function qg({open:', 'function mT({label:', 'function hT({title:', 'function G({children:', 'Q.apiKeyRow','q.switchList']:
         if anchor not in stock: raise ValueError('Incompatible CPA components')

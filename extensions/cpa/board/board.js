@@ -1,4 +1,4 @@
-function installModelBoard(getData) {
+function installModelBoard(getData, getKeys) {
   "use strict";
   const css=__BOARD_STYLE__;
   const colors=['#1765ff','#15c5f1','#ff9000','#35c987','#9666ff','#f2648d','#3b9fe6','#edbe35','#13b6aa','#c277df','#ff7059','#91bc4c'];
@@ -101,6 +101,11 @@ function installModelBoard(getData) {
         if(!e.target.closest('.plot,.ring'))this.clearTips();
       });
       this.el.addEventListener("change",e=>{
+        if(e.target.id==='key-filter'){
+          this.keyID=e.target.value;
+          this.pages=[0,0];this.hiddenSets.forEach(s=>s.clear());this.expanded.clear();
+          this.render();this.root.getElementById('key-filter')?.focus({preventScroll:true});
+        }
         if(e.target.id==='metric'){this.unit=e.target.value;this.pages[0]=0;this.hiddenSets[0].clear();this.render();this.root.getElementById('metric')?.focus({preventScroll:true})}
       });
       this.handleVis=()=>{if(!document.hidden&&Date.now()-(this.last||0)>15000)this.refresh()};
@@ -134,9 +139,10 @@ function installModelBoard(getData) {
       if(!this.data)this.el.innerHTML=`<h1>模型调用分析</h1><div class="loading" role="status">正在读取调用统计…</div>`;
       this.el.querySelector('.refresh')?.classList.add('loadingIcon');
       try{
-        const data=await getData(control.signal);
+        const [data,keys]=await Promise.all([getData(control.signal),getKeys(control.signal).catch(()=>null)]);
         if(!this.isConnected||control.signal.aborted)return;
         if(data?.version!==1||!Array.isArray(data.rows)||!data.updated||!data.fields||data.fields.join()!==['at','model',...totals].join())throw Error("format");
+        this.keys=keys;
         this.data=data;this.last=Date.now();this.failed=false;
       }catch(e){
         if(control.signal.aborted)return;
@@ -174,7 +180,12 @@ function installModelBoard(getData) {
       if(!this.data){
         this.el.innerHTML=`<h1>模型调用分析</h1><div class="loading" role="alert">暂时无法读取统计数据 <button class="btn" data-action="refresh">重新加载</button></div>`;return
       }
-      const d=this.data;
+      const id=this.keyID||'', byKey=this.data.byKey||{};
+      const labels=new Map(this.keys||[]);
+      for(const k of Object.keys(byKey))if(!labels.has(k))labels.set(k,(this.keys?'已移除或未关联':'密钥')+' · '+k.slice(-6));
+      if(id&&!labels.has(id))labels.set(id,'无可用记录 · '+id.slice(-6));
+      const options=[...labels].sort((a,b)=>a[1].localeCompare(b[1],'zh-CN')).map(([k,label])=>`<option value="${esc(k)}" ${id===k?'selected':''}>${esc(label)}</option>`).join('');
+      const d=id?{...this.data,rows:byKey[id]?.rows||[],estimates:byKey[id]?.estimates||[],since:this.data.keySince||this.data.since}:this.data;
       let a=aggregate(d,this.period,this.unit||'usd');
       if(!this.unit&&!a.spend.length)a=aggregate(d,this.period,'tokens');
       this.a=a;
@@ -189,6 +200,8 @@ function installModelBoard(getData) {
 
       const head=(id,title,total,type,names,t)=>`<header><div class="headrow"><span class="badge ${id}">${icon(type,19)}</span><h2>${title}</h2><span class="sum" title="${total}">${total==='暂无数据'?'':'总计'} ${total}</span>${id==='spend'?`<label class="select"><select id="metric" aria-label="消耗单位"><option value="usd" ${isUSD?'selected':''}>USD</option><option value="tokens" ${isUSD?'':'selected'}>Token</option></select>${icon('down',14)}</label>`:''}</div>${tabs(id,names,t)}</header>`;
       this.el.innerHTML=`<div class="toolbar"><div class="heading"><h1>模型调用分析</h1><span role="status" class="status ${stale?'offline':''}"><i></i>${stale?(this.failed?'更新失败':'等待同步'):time(d.updated,'hm')+' 更新'}</span></div><div class="tools">${tabs('period',opts,this.period)}<button class="btn refresh" title="刷新统计" aria-label="刷新统计" data-action="refresh">${icon('refresh',18)}</button></div></div>
+      <div class="keybar"><label class="select">API Key<select id="key-filter" aria-label="按 API Key 筛选"><option value="">全部密钥</option>${options}</select>${icon('down',14)}</label>
+      <span>${id&&!d.rows.length?'这把密钥暂无调用记录 · ':''}${d.keySince?'分密钥统计自 '+time(d.keySince)+' 开始，之前的记录仅计入全部密钥。':'正在等待分密钥数据。'}</span></div>
       <div class="charts">
       <section class="card">${head('spend','消耗分布',cost,'wallet',['柱状图','面积图','扇形图'],this.spend)}
         <div class="body" id="spendChart"></div>

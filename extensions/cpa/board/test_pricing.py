@@ -38,6 +38,23 @@ class Pricing(unittest.TestCase):
         c.record(self.db,dict(ev,tokens=dict(input_tokens=450,output_tokens=200)))
         self.assertEqual(self.snapshot()['estimates'],[])
         self.assertEqual(self.snapshot()['rows'][0][-2:],[0.003,1])
+    def test_key_isolation_and_replacement(self):
+        legacy = dict(self.ev,api_key="fake-legacy-example",request_id="shared")
+        managed = dict(self.ev,api_key="managed-abcdef01234567",request_id="shared")
+        c.record(self.db,legacy)
+        c.record(self.db,managed)
+        c.record(self.db,dict(legacy,cost_details=dict(cost=.02)))
+        c.record(self.db,dict(self.ev,failed=True))
+        j=self.snapshot()
+        self.assertNotIn(legacy['api_key'],json.dumps(j))
+        self.assertNotIn(managed['api_key'],json.dumps(j))
+        self.assertEqual(j['rows'][0][2],3)
+        self.assertEqual(len(j['byKey']),2)
+        self.assertAlmostEqual(j['byKey']['abcdef01234567']['estimates'][0][3],.0015)
+        group=j['byKey'][c.key_id(legacy)]
+        self.assertEqual(group['rows'][0][2],1)
+        self.assertAlmostEqual(group['rows'][0][-2],.02)
+        self.assertEqual(group['estimates'],[])
     def test_mixed(self):
         c.record(self.db,self.ev)
         c.record(self.db,dict(self.ev,cost_details=dict(cost=0)))
