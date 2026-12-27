@@ -42,18 +42,25 @@ function installModelBoard(getData) {
     const uStep=recent?(end-first<2100?60:300):step;
     const uStart=recent?Math.floor(first/uStep)*uStep:step===86400?day(first):Math.floor(first/step)*step;
     const u=dates(uStart,end,uStep), lookup=new Map();
+    const estimates=new Map((data.estimates||[]).map(e=>[e[0]+'|'+e[1],e]));
     for (const row of data.rows) {
       const [at,name]=row;
       if(at<start||at>end||row[2]<1)continue;
       let m=lookup.get(name);
       if(!m){
-        m={name,trend:x.map(()=>0),spend:u.map(()=>0)};
+        m={name,estimated:0,estimatedUSD:0,reportedUSD:0,trend:x.map(()=>0),spend:u.map(()=>0)};
         for(const k of totals)m[k]=0;
         lookup.set(name,m);
       }
       totals.forEach((k,i)=>{m[k]+=row[i+2]});
+      const [, ,count,amount]=estimates.get(at+'|'+name)||[0,'',0,0];
+      m.estimated+=count;
+      m.estimatedUSD+=amount;
+      m.reportedUSD+=row[10];
+      m.priced+=count;
+      m.usd+=amount;
       m.trend[Math.floor((at-start)/step)]+=row[2];
-      if(row[4]>0)m.spend[Math.max(0,Math.floor((at-uStart)/uStep))]+=row[metric==='usd'?10:6];
+      if(row[4]>0)m.spend[Math.max(0,Math.floor((at-uStart)/uStep))]+=(metric==='usd'?row[10]+amount:row[6]);
     }
     const models=[...lookup.values()].sort((a,b)=>b.calls-a.calls||a.name.localeCompare(b.name));
     models.forEach((m,i)=>{m.color=ink(i);m.index=i});
@@ -173,8 +180,14 @@ function installModelBoard(getData) {
       this.a=a;
       const isUSD=a.metric==='usd', total=sum(a.models,'calls'), covered=sum(a.models,isUSD?'priced':'known'),used=sum(a.models,a.metric);
       const stale=this.failed||!d.connected||Date.now()/1000-d.updated>100;
-      const cost=covered?(isUSD?usd(used):num(used)):'未上报';
-      const head=(id,title,total,type,names,t)=>`<header><div class="headrow"><span class="badge ${id}">${icon(type,19)}</span><h2>${title}</h2><span class="sum" title="${total}">${total==='未上报'?'':'总计'} ${total}</span>${id==='spend'?`<label class="select"><select id="metric" aria-label="消耗单位"><option value="usd" ${isUSD?'selected':''}>USD</option><option value="tokens" ${isUSD?'':'selected'}>Token</option></select>${icon('down',14)}</label>`:''}</div>${tabs(id,names,t)}</header>`;
+      const estimated=sum(a.models,'estimated'), reported=sum(a.models,'priced')-estimated;
+      const cost=covered?(isUSD?(estimated?'≈ ':'')+usd(used):num(used)):'暂无数据';
+      const feeds=Object.entries(d.pricing?.sources||{}).map(([name,at])=>esc(name)+' '+time(at)+(d.updated-at>86400?'（缓存超过 24 小时）':''));
+      const note=isUSD?
+        `上游实报 ${usd(sum(a.models,'reportedUSD'))}（${num(reported)} 次） · 估算 ${usd(sum(a.models,'estimatedUSD'))}（${num(estimated)} 次）${total>covered?' · '+num(total-covered)+' 次未计费或缺少数据':''}。估算按公开 Token 单价计算，可能与实际账单不同。`:
+        `Token 自 ${time(d.since)} 起记录，费用以 USD 显示。`;
+
+      const head=(id,title,total,type,names,t)=>`<header><div class="headrow"><span class="badge ${id}">${icon(type,19)}</span><h2>${title}</h2><span class="sum" title="${total}">${total==='暂无数据'?'':'总计'} ${total}</span>${id==='spend'?`<label class="select"><select id="metric" aria-label="消耗单位"><option value="usd" ${isUSD?'selected':''}>USD</option><option value="tokens" ${isUSD?'':'selected'}>Token</option></select>${icon('down',14)}</label>`:''}</div>${tabs(id,names,t)}</header>`;
       this.el.innerHTML=`<div class="toolbar"><div class="heading"><h1>模型调用分析</h1><span role="status" class="status ${stale?'offline':''}"><i></i>${stale?(this.failed?'更新失败':'等待同步'):time(d.updated,'hm')+' 更新'}</span></div><div class="tools">${tabs('period',opts,this.period)}<button class="btn refresh" title="刷新统计" aria-label="刷新统计" data-action="refresh">${icon('refresh',18)}</button></div></div>
       <div class="charts">
       <section class="card">${head('spend','消耗分布',cost,'wallet',['柱状图','面积图','扇形图'],this.spend)}
@@ -183,12 +196,20 @@ function installModelBoard(getData) {
       <section class="card">${head('trend','模型调用分析',num(total),'pie',['调用趋势','调用次数分布','调用次数排行'],this.trend)}
         <div class="body" id="callChart"></div>
       </section></div>
-      <div class="note">${icon('info',15)}<span>${isUSD?`${num(covered)} / ${num(total)} 次调用上报了 USD，未上报的金额不计入合计。`:`Token 自 ${time(d.since)} 起记录，${sum(a.models,'priced')?'费用仅统计上游已上报的 USD。':'上游暂未上报 USD 费用。'}`}</span></div>
+      <div class="note">${icon('info',15)}<span>${note}<br>价表每 6 小时同步 · ${feeds.join(' · ')||'暂无可用价表'}。展开模型可查看单价。</span></div>
       ${this.table()}
       <footer>${icon('clock',14)}北京时间 · ${time(a.start)} 至 ${time(d.updated)}<span>每 30 秒刷新</span></footer>`;
       this.draw();
       if(scroll)this.el.querySelector('.model-scroll').scrollLeft=scroll;
       if(focus)this.el.querySelector(focus)?.focus({preventScroll:true});
+    }
+    priceDetails(m){
+      const r=this.data.pricing?.rates?.[m.name];
+      if(!r||!r.source)return '<div>暂无匹配的公开单价</div>';
+      const prices=t=>[['输入',t.input],['缓存读取',t.cache],['缓存写入',t.write],['图片输入',t.image_input],['图片缓存',t.image_cache],['输出',t.output]]
+        .filter(([,v])=>v!=null).map(([k,v])=>k+' '+usd(v)).join(' · ');
+      const tiers=(r.tiers||[]).map(t=>`<div>输入超过 ${num(t.above)} Token · ${prices({...r,...t})}</div>`).join('');
+      return `<div>当前参考价 · ${esc(r.source)} · ${time(r.updated)} · USD / 百万 Token</div><div>${prices(r)}</div>${tiers}`;
     }
     table(){
       const ms=this.a.models;
@@ -197,8 +218,8 @@ function installModelBoard(getData) {
       <div class="model-scroll"><table><thead><tr><th>模型</th><th>调用次数</th><th class="wide">成功率</th><th class="wide">输入</th><th class="wide">缓存命中</th><th class="wide">输出</th><th class="wide">总 Token</th><th>费用 (USD)</th></tr></thead>
       <tbody>${ms.map(m=>{
         const open=this.expanded.has(m.name),rate=pct(1-m.errors/m.calls);
-        return `<tr><td><button class="model" data-action="row" data-i="${m.index}" aria-expanded="${open}" title="${esc(m.name)}">${dot(m.color)}<span>${esc(m.name)}</span>${icon(open?'up':'down',14)}</button></td><td>${num(m.calls)}</td><td class="wide">${rate}</td><td class="wide">${val(m,'input')}</td><td class="wide">${val(m,'cached')}</td><td class="wide">${val(m,'output')}</td><td class="wide">${val(m,'tokens')}</td><td class="${m.priced?'':'muted'}">${m.priced?usd(m.usd):'未上报'}</td></tr>
-        ${open?`<tr class="details"><td colspan="8"><b>${esc(m.name)}</b><div class="facts">${[['成功率',rate],['失败次数',num(m.errors)],['输入 Token',val(m,'input')],['缓存命中',val(m,'cached')],['输出 Token',val(m,'output')],['总 Token',val(m,'tokens')],['上报用量',num(m.known)+' 次'],['上报费用',num(m.priced)+' 次']].map(v=>`<div>${v[0]}<strong>${v[1]}</strong></div>`).join('')}</div></td></tr>`:''}`
+        return `<tr><td><button class="model" data-action="row" data-i="${m.index}" aria-expanded="${open}" title="${esc(m.name)}">${dot(m.color)}<span>${esc(m.name)}</span>${icon(open?'up':'down',14)}</button></td><td>${num(m.calls)}</td><td class="wide">${rate}</td><td class="wide">${val(m,'input')}</td><td class="wide">${val(m,'cached')}</td><td class="wide">${val(m,'output')}</td><td class="wide">${val(m,'tokens')}</td><td class="${m.priced?'':'muted'}">${m.priced?(m.estimated?'≈ ':'')+usd(m.usd):'—'}</td></tr>
+        ${open?`<tr class="details"><td colspan="8"><b>${esc(m.name)}</b><div class="facts">${[['成功率',rate],['失败次数',num(m.errors)],['输入 Token',val(m,'input')],['缓存命中',val(m,'cached')],['输出 Token',val(m,'output')],['总 Token',val(m,'tokens')],['上报用量',num(m.known)+' 次'],['上游实报 · '+num(m.priced-m.estimated)+' 次',m.priced>m.estimated?usd(m.reportedUSD):'—'],['估算 · '+num(m.estimated)+' 次',m.estimated?usd(m.estimatedUSD):'—']].map(v=>`<div>${v[0]}<strong>${v[1]}</strong></div>`).join('')}</div><div style="margin-top:14px;line-height:1.8">${this.priceDetails(m)}</div></td></tr>`:''}`
       }).join('')}</tbody></table></div>${ms.length?'':'<div class="loading">所选时段暂无调用</div>'}</section>`;
     }
     draw(){
@@ -227,7 +248,7 @@ function installModelBoard(getData) {
       const buttons=k&&kind==='pie'?`<div class="switch" role="group" aria-label="占比图形">${['扇形图','环形图'].map((label,i)=>`<button data-action="pieMode" data-i="${i}" aria-pressed="${i===this.pieMode}">${label}</button>`).join('')}</div>`:'';
       let body,meta=null;
       if(!all.length){
-        body=`<div class="empty">${icon(k?'pie':'wallet',30)}<b>${k?'该时段暂无调用':isMoney?'上游未上报 USD 费用':'该时段暂无 Token 用量'}</b>${isMoney?'<button class="btn" data-action="showTokens">查看 Token 消耗</button>':''}</div>`
+        body=`<div class="empty">${icon(k?'pie':'wallet',30)}<b>${k?'该时段暂无调用':isMoney?'暂无可统计的 USD 费用':'该时段暂无 Token 用量'}</b>${isMoney?'<button class="btn" data-action="showTokens">查看 Token 消耗</button>':''}</div>`
       }else if(kind==='rank'){
         body=`<div class="ranking">${all.map((m,i)=>`<div class="rankrow"><span class="place">${pad(i+1)}</span><div class="rankmain"><div><span title="${esc(m.name)}">${esc(m.name)}</span><strong>${num(m.calls)}</strong></div><div class="track"><div style="width:${m.calls/all[0].calls*100}%;background:${m.color}"></div></div></div></div>`).join('')}</div>`;
       }else if(!series.length){

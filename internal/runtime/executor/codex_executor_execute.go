@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyscope"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -131,6 +132,14 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	account, _ := auth.Metadata["account_id"].(string)
 	if strings.TrimSpace(token) == "" || strings.TrimSpace(account) == "" {
 		return resp, codexvideo.ErrUnsupported
+	}
+	// A video turn owns its tool set, even when tool_choice becomes auto.
+	// Suppress optional chat tool injection without changing access policy
+	// or mutating the rule shared with other requests.
+	if rule := keyscope.From(ctx); rule != nil && rule.ChatRequest {
+		scoped := *rule
+		scoped.ChatRequest = false
+		ctx = keyscope.With(ctx, &scoped)
 	}
 	remote := codexvideo.Remote{Client: helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0), Token: token, AccountID: account}
 	payload, err := codexvideo.Run(ctx, req.Payload, remote, func(body []byte, video *codexvideo.Turn) ([]byte, error) {
@@ -385,10 +394,22 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 		err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
 		return resp, err
 	}
-	data, errRead := io.ReadAll(httpResp.Body)
-	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
-
-	events := helps.NewCodexSSEScanner(ctx, bytes.NewReader(data), len(data)+1)
+	var events *helps.CodexSSEScanner
+	var errRead error
+	var sink codexvideo.Stream
+	if video != nil {
+		sink = codexvideo.StreamFrom(ctx)
+	}
+	if sink != nil {
+		// Consume the inference SSE as it arrives. Only the video adapter may
+		// surface events from these internal, account-bound tool rounds.
+		events = helps.NewCodexSSEScanner(ctx, httpResp.Body, 32<<20)
+	} else {
+		var data []byte
+		data, errRead = io.ReadAll(httpResp.Body)
+		helps.AppendAPIResponseChunk(ctx, e.cfg, data)
+		events = helps.NewCodexSSEScanner(ctx, bytes.NewReader(data), len(data)+1)
+	}
 	outputItemsByIndex := make(map[int64][]byte)
 	var outputItemsFallback [][]byte
 	sawOutputDelta := false
@@ -421,6 +442,9 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 			return resp, err
 		}
 
+		if sink != nil {
+			sink.Observe(eventData)
+		}
 		if eventType == "response.output_item.done" {
 			itemResult := ojson.GetBytesNoCopy(eventData, "item")
 			if !itemResult.Exists() || itemResult.Type != ojson.JSON {
@@ -520,6 +544,9 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 		publishImageUsage()
 		resp = cliproxyexecutor.Response{Payload: out, Incomplete: eventType == "response.incomplete", Headers: httpResp.Header.Clone()}
 		return resp, nil
+	}
+	if sink != nil {
+		errRead = events.Err()
 	}
 	if errRead != nil {
 		if errCtx := ctx.Err(); errCtx != nil {

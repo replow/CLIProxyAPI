@@ -1,0 +1,27 @@
+[Unit]
+Description=CPA public model price synchronization
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=cpa-pricing
+Group=cpa-pricing
+StateDirectory=cpa-pricing
+StateDirectoryMode=0755
+ExecStart=/usr/bin/python3 -I -B /opt/cpa-board/pricing.py
+TimeoutStartSec=100
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+InaccessiblePaths=-/etc/cliproxyapi -/var/lib/cliproxyapi -/var/lib/cpa-board -/opt/cpa-policy -/opt/cliproxyapi
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=192M

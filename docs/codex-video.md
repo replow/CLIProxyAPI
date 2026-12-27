@@ -37,6 +37,27 @@ finally:
 
 Expect blue, yellow and magenta, changing at 2 and 4 seconds. An HTTP 200 by itself does not establish that the model inspected the video.
 
+## Streaming
+
+Use the same uploaded file and request with `stream=True`. Listen for
+`response.output_text.delta` and handle `response.completed`, `response.incomplete`
+and `response.failed`. After upload, the gateway opens one SSE response across
+all tool rounds. Completed reads appear as video_read_call output items.
+Only the final aggregate usage should be counted. Regular HTTP errors apply
+before the stream starts. Do not retry a failed stream automatically, as the
+video may already have been sent to the selected account.
+
+If configuration rules append image or search tools to Responses requests,
+exclude video turns from those rules. Add both paths to the relevant
+model selector's existing `not-exist` list. The first covers the internal
+video function and the second covers the incoming hosted tool.
+
+```yaml
+not-exist:
+  - tools.#(name=="video_read").name
+  - tools.#(type=="video_read").type
+```
+
 ## Request lifecycle and limits
 
 The local store accepts MP4s up to 32 MiB with a 128 MiB shared staging budget, at most 1,024 files and a 15-minute lifetime. This is not a process-wide memory limit: active reads can retain their own references and decoded tool responses consume additional memory.
@@ -49,5 +70,5 @@ Only direct Codex OAuth credentials are eligible. A router cannot substitute a p
 - The selected OAuth account receives the video only after the first inference request passes validation. Payload rules apply to each inference turn. Removing the video function or dropping or replacing video frames fails the request instead of producing a text-only answer.
 - Reusing a local file ID in another request performs a new upload and may select another account. `DELETE /v1/files/{file_id}` removes only the local copy. It does **not** erase data already sent to OpenAI.
 - CPA translates one server-side video tool into model-directed function calls. The selected account handles the upload, `video_understanding.video_view` reads and inference for a request. Frame data is supplied to subsequent turns. The returned usage totals include all inference turns; tool output is not a byte-for-byte replica of hosted OpenAI events.
-- One video, user text, non-streaming HTTP Responses, frames only. No client-managed video reads, audio, arbitrary URLs, local paths, previous-response chaining, additional tools or client-specified tool choice. Up to four reads, twelve frames per read and 16 MiB of encoded images per request. These limits favor short clips.
+- One video, user text, HTTP Responses with optional SSE streaming, frames only. No client-managed video reads, audio, arbitrary URLs, local paths, previous-response chaining, additional tools or client-specified tool choice. Up to four reads, twelve frames per read and 16 MiB of encoded images per request. These limits favor short clips.
 - The upstream services are account-dependent and may change. A failed upload, unavailable tool or empty read is an error, not permission to answer without video evidence. A tool failure can occur **after** uploading the video. Do not enable this feature on a shared instance without reviewing caller identity, account routing, retention and logging policies.

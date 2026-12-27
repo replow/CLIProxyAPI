@@ -24,8 +24,30 @@ CGO_ENABLED=1 go build -o cli-proxy-api ./cmd/server
 
 - 将 board 目录部署到 /opt/cpa-board，安装其中的 systemd 单元。示例假设原管理面板在 /var/lib/cliproxyapi/static/management.html。准备 /var/www/cpa-board 并授予 cliproxyapi 用户写权限。
 - 启动 cpa-board-panel.service 生成管理页面，启用 cpa-board-panel.path 跟踪上游页面变化。扩展依赖对应版本的前端组件。若上游压缩代码改变，请检查 integrate.py 并重新适配，生成失败时 Nginx 会回退到原版面板。
-- 为 cpa-board 账号建立 /var/lib/cpa-board/private 和 /var/lib/cpa-board/summary。仅 summary 需要 Nginx 可读。在 /etc/cliproxyapi/management.env 设置 MANAGEMENT_PASSWORD，限制文件读取权限。启用用量统计，启动 cpa-board.service 收集按小时聚合的模型用量。费用沿用上游 USD。
+- 为 cpa-board 账号建立 /var/lib/cpa-board/private 和 /var/lib/cpa-board/summary。仅 summary 需要 Nginx 可读。在 /etc/cliproxyapi/management.env 设置 MANAGEMENT_PASSWORD，限制文件读取权限。启用用量统计，启动 cpa-board.service 收集按小时聚合的模型用量。费用优先使用上游实报 USD，包含明确上报的零费用。
 - 在同域 HTTPS 虚拟主机中引入 board/analytics.nginx，保留 CPA 的管理 API 反代。需要 Nginx auth_request 模块。分析页面为 `/management.html#/model-analysis`。
+
+### 自动同步模型价格
+
+安装 board 目录中的 cpa-pricing.service 和 cpa-pricing.timer，创建无登录权限的系统用户和同名组 cpa-pricing。价格服务只下载 OpenRouter 和 LiteLLM 的公开价表，无需 API Key。统计进程仍只访问本机网络。
+
+```sh
+systemctl daemon-reload
+systemctl start cpa-pricing.service
+systemctl enable --now cpa-pricing.timer
+systemctl restart cpa-board.service
+systemctl start cpa-board-panel.service
+```
+
+每 6 小时自动更新一次 /var/lib/cpa-pricing/prices.json，单个来源失败时保留该来源的上次有效价格。手动执行 systemctl start cpa-pricing.service 可立即同步，统计进程会自动重读。展开模型可查看当前每百万 Token 的 USD 单价和更新时间。
+
+未上报费用的成功调用按公开价格估算，区分输入、缓存和输出。优先使用 OpenRouter，缺价时匹配 LiteLLM。仅估算 Token 费用，工具费、图片细分用量缺失或特殊折扣可能导致偏差。历史记录仅对能区分费用来源的分钟汇总补算，多请求汇总使用基础费率。已估算的费用不会随价格变动重算。缺少价格或用量时不计入费用合计。
+
+### 可选的视频理解与流式输出
+
+在 v8 配置中启用 `multimedia.codex-video: true`，使用支持视频读取的 Codex OAuth 账号。将 MP4 上传到 `/v1/files`，再通过 `/v1/responses` 发送 `input_video_reference` 和服务端 `video_read` 工具。设置 `stream: true` 可接收 SSE 增量文本，省略或设为 `false` 则返回 JSON。仅支持单段视频画面，不包含音轨。反向代理可能限制上传大小。
+
+如果全局配置会自动添加生图或搜索工具，请先按[视频配置说明](../../docs/codex-video.md)排除视频请求。上传前请确认账号路由及数据保留策略。删除本地临时文件不会删除已上传到上游的副本。
 
 ### 可选的 DSH 图片兼容
 

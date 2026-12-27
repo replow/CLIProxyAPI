@@ -12,6 +12,8 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyscope"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -19,6 +21,7 @@ import (
 
 // Exercise the real request translators and both HTTP protocols without network access.
 type videoTransport struct {
+	sink                         *videoProbe
 	requests, turns, views, puts int
 	uploadModel                  string
 	models                       []string
@@ -87,6 +90,11 @@ func (v *videoTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	default:
 		return nil, fmt.Errorf("unexpected path: %s", req.URL.Path)
 	}
+	if v.sink != nil && v.turns == 2 && req.URL.Path == "/backend-api/codex/responses" {
+		delta := `data: {"type":"response.output_text.delta","item_id":"msg_test","content_index":0,"output_index":0,"delta":"ans"}` + "\n\n"
+		gated := &videoGate{Reader: strings.NewReader(result), sink: v.sink}
+		return &http.Response{Request: req, StatusCode: 200, Header: http.Header{"Content-Type": {mime}}, Body: io.NopCloser(io.MultiReader(strings.NewReader(delta), gated))}, nil
+	}
 	return &http.Response{Request: req, StatusCode: 200, Header: http.Header{"Content-Type": {mime}}, Body: io.NopCloser(strings.NewReader(result))}, nil
 }
 
@@ -94,8 +102,20 @@ func executeVideoFixture(t *testing.T, v *videoTransport, cfg *config.Config, he
 	t.Helper()
 	ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", v)
 	ctx = codexvideo.WithFile(ctx, "file-control", []byte("control"))
+	enabled := true
+	policy := &keyscope.Rule{ChatRequest: true, ChatImage: &enabled, CodexSearch: &enabled}
+	ctx = keyscope.With(ctx, policy)
+	defer func() {
+		if !policy.ChatRequest {
+			t.Error("shared key policy was modified")
+		}
+	}()
 	a := &auth.Auth{ID: "test", Provider: "codex", Attributes: map[string]string{"auth_kind": "oauth"}, Metadata: map[string]any{"account_id": "acct", "access_token": "test"}}
 	input := []byte(`{"model":"gpt-6.3-astra","tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"server","file_id":"file-control"},{"type":"input_text","text":"What changed?"}]}]}`)
+	if v.sink != nil {
+		ctx = codexvideo.WithStream(ctx, v.sink)
+		input = []byte(strings.Replace(string(input), `"model":`, `"stream":true,"model":`, 1))
+	}
 	a.Metadata["headers"] = headers
 	auth.ApplyCustomHeadersFromMetadata(a)
 	return NewCodexExecutor(cfg).Execute(ctx, a, core.Request{Model: model, Payload: input}, core.Options{SourceFormat: translator.FormatOpenAIResponse, OriginalRequest: input, Headers: http.Header{"X-Workspace": {"other"}}})
@@ -174,5 +194,34 @@ func TestVideoCodexTransport(t *testing.T) {
 	resp, err := executeVideoFixture(t, v, &config.Config{}, nil, "gpt-6.3-astra")
 	if err != nil || v.turns != 2 || v.views != 1 || v.puts != 1 || ojson.GetBytes(resp.Payload, "usage.total_tokens").Int() != 50 {
 		t.Fatalf("%+v, err=%v body=%s", v, err, resp.Payload)
+	}
+}
+
+type videoProbe struct{ ready, read, delta bool }
+
+func (s *videoProbe) Ready()                { s.ready = true }
+func (s *videoProbe) Read(_ map[string]any) { s.read = s.ready }
+func (s *videoProbe) Observe(b []byte) {
+	if ojson.GetBytes(b, "delta").String() == "ans" {
+		s.delta = s.read
+	}
+}
+
+type videoGate struct {
+	*strings.Reader
+	sink *videoProbe
+}
+
+func (g *videoGate) Read(p []byte) (int, error) {
+	if !g.sink.delta {
+		return 0, errors.New("read completion before delivering delta")
+	}
+	return g.Reader.Read(p)
+}
+func TestVideoLiveDelta(t *testing.T) {
+	v := &videoTransport{sink: new(videoProbe)}
+	resp, err := executeVideoFixture(t, v, &config.Config{}, nil, "gpt-6.3-astra")
+	if err != nil || !v.sink.delta || v.puts != 1 || v.views != 1 || v.turns != 2 || ojson.GetBytes(resp.Payload, "usage.total_tokens").Int() != 50 {
+		t.Fatalf("sink=%+v, err=%v", v.sink, err)
 	}
 }

@@ -37,9 +37,91 @@ def setup(db):
         db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, val INTEGER)")
         for table in ('series','history'):
             db.execute("CREATE TABLE IF NOT EXISTS "+table+"(at INTEGER, model TEXT, calls INTEGER, errors INTEGER, live INTEGER, known INTEGER, tokens INTEGER, input INTEGER, output INTEGER, cached INTEGER, usd REAL, priced INTEGER, PRIMARY KEY(at,model)) WITHOUT ROWID")
+        db.execute("CREATE TABLE IF NOT EXISTS estimates(at INTEGER, model TEXT, calls INTEGER, usd REAL, PRIMARY KEY(at,model)) WITHOUT ROWID")
         db.execute("INSERT OR IGNORE INTO meta VALUES('since',?)", (int(time.time()),))
 
 UPSERT = "INSERT INTO series VALUES(" + ",".join(["?"] * (len(FIELDS)+2)) + ") ON CONFLICT(at,model) DO UPDATE SET " + ",".join(f"{k}={k}+excluded.{k}" for k in FIELDS)
+
+PRICES = Path('/var/lib/cpa-pricing/prices.json')
+CATALOG = {}
+STAMP = None
+SOURCES = ('OpenRouter','LiteLLM')
+ESTIMATE = """INSERT INTO estimates VALUES(?,?,?,?) ON CONFLICT(at,model)
+              DO UPDATE SET calls=calls+excluded.calls,usd=usd+excluded.usd"""
+
+def price_for(model):
+    key = re.sub(r'\((?:none|minimal|low|medium|high|xhigh|ultra|auto|\d+)\)$','',model.lower()).strip()
+    # Prefer an up-to-date feed when the primary has been unavailable for a day.
+    now = time.time()
+    for source in sorted(SOURCES,key=lambda s: now-CATALOG.get(s,{}).get('updated',0)>86400):
+        feed = CATALOG.get(source,{})
+        rate = feed.get('models',{}).get(key)
+        if rate:
+            return dict(rate,source=source,updated=feed['updated'])
+    return None
+
+def estimate(rate,inp,out,cached,write=0,image=0,image_cache=0,aggregate=False):
+    if not rate or inp+out<=0:
+        return None
+    # A historical minute with several requests has no per-request context length.
+    if not aggregate:
+        for tier in rate.get('tiers',[]):
+            if inp>tier['above']:
+                rate = dict(rate,**tier)
+    cached = min(inp,cached)
+    write = min(inp-cached,write)
+    plain = inp-cached-write
+    image_cache = min(cached,image,image_cache)
+    image = min(plain,image-image_cache)
+    read = rate.get('cache',rate['input'])
+    return ((plain-image)*rate['input']+image*rate.get('image_input',rate['input'])
+            +(cached-image_cache)*read+image_cache*rate.get('image_cache',read)
+            +write*rate.get('write',rate['input'])+out*rate['output'])/1e6
+
+def reload_prices(db,initial=False):
+    global CATALOG,STAMP
+    try:
+        stamp = PRICES.stat().st_mtime_ns
+        if STAMP==stamp and not initial:
+            return
+        with PRICES.open('rb') as fp:
+            payload = json.loads(fp.read(8*1024*1024))
+        feeds = {}
+        for source in SOURCES:
+            if source not in payload:
+                continue
+            feed = payload[source]
+            if not 0<int(feed['updated'])<=time.time()+60:
+                raise ValueError()
+            for rate in feed['models'].values():
+                if set(rate)-{'input','output','cache','write','image_input','image_cache','tiers'} or not {'input','output'}<=set(rate):
+                    raise ValueError()
+                for part in [rate]+rate.get('tiers',[]):
+                    if part is not rate and ('above' not in part or set(part)-{'input','output','cache','write','above'}):
+                        raise ValueError()
+                    if not all(type(v) in (int,float) and 0<=v<=1e9 for k,v in part.items() if k!='tiers'):
+                        raise ValueError()
+            feeds[source] = dict(models=feed['models'],updated=int(feed['updated']))
+        if not feeds:
+            raise ValueError()
+    except (ValueError,TypeError,KeyError,AttributeError,OSError,OverflowError):
+        if initial:
+            print("Price cache unavailable",flush=True)
+        return
+    CATALOG = feeds
+    # Only backfill minutes where no reported charges could be counted twice.
+    # At runtime skip the active deduplication window.
+    end = int(time.time())+(120 if initial else -1920)
+    with db:
+        rows = db.execute("""SELECT at,model,known,input,output,cached FROM series s
+          WHERE at<? AND priced=0 AND known>0 AND known<=calls-errors AND input+output>0
+          AND NOT EXISTS(SELECT 1 FROM estimates e WHERE e.at=s.at AND e.model=s.model AND e.calls>0)""",(end,))
+        for at,model,count,inp,out,cached in rows:
+            money = estimate(price_for(model),inp,out,cached,aggregate=count>1)
+            if money is not None:
+                db.execute(ESTIMATE,(at,model,count,money))
+    STAMP = stamp
+
 
 def record(db, o):
     if not isinstance(o,dict) or o.get('generate') is False or (o.get('fail') or {}).get('state_only'):
@@ -56,14 +138,26 @@ def record(db, o):
     inp,out=num('input_tokens'),num('output_tokens')
     cached=min(inp,max(num('cache_read_tokens'),num('cached_tokens')))
     total=num('total_tokens') or inp+out
+    write = num('cache_creation_tokens')
+    breakdown = o.get("token_breakdown") or {}
+    if breakdown.get("quality")=="complete":
+        inputs,outputs = breakdown["input"],breakdown["output"]
+        inp,out = int(inputs["total_tokens"]),int(outputs["total_tokens"])
+        cached,write = int(inputs["cache_read_tokens"]),int(inputs["cache_write_tokens"])
+        total = inp+out
     detail=o.get("cost_details") or {}
     price=detail.get("cost")
     ticks=detail.get("cost_in_usd_ticks")
     # A tick is one ten-billionth of one USD. Count only one cost field per event.
-    if price is None and isinstance(ticks,int) and ticks>=0:
+    def valid(value):
+        return type(value) in (int,float) and 0<=value<1e8 and math.isfinite(value)
+    if not valid(price) and type(ticks) is int and 0<=ticks<10**18:
         price=ticks/10_000_000_000
-    priced=isinstance(price,(int,float)) and math.isfinite(price) and 0<=price<1e8
+    priced=valid(price)
     error=int(bool(o.get('failed')))
+    money = None
+    if not priced and not error:
+        money = estimate(price_for(model),inp,out,cached,write,num('image_input_tokens'),num('cached_image_tokens'))
     bucket=epoch//60*60
     counter=[1,error,1,int(total>0),total,inp,out,cached,price if priced else 0.,int(priced)]
     # Scheduler retries with the same request id are counted once per model.
@@ -73,14 +167,22 @@ def record(db, o):
     while RECENT and (len(RECENT)>16384 or next(iter(RECENT.values()))[0]<now-1800):
         RECENT.popitem(last=False)
     prev=RECENT.get(ident)
-    if prev and not prev[2][1] and (error or total<=prev[2][4]):
-        return
+    if prev and not prev[2][1]:
+        had_price = bool(prev[2][-1])
+        if error or (had_price and not priced) or (priced==had_price and total<=prev[2][4]):
+            return
+        if priced and total<prev[2][4]:
+            counter[3:8]=prev[2][3:8]
     with db:
         if prev:
             db.execute(UPSERT,[prev[1],model]+[-x for x in prev[2]])
+            if prev[3] is not None:
+                db.execute(ESTIMATE,(prev[1],model,-1,-prev[3]))
         db.execute(UPSERT,[bucket,model]+counter)
+        if money is not None:
+            db.execute(ESTIMATE,(bucket,model,1,money))
     if ident:
-        RECENT[ident]=(now,bucket,counter)
+        RECENT[ident]=(now,bucket,counter,money)
         RECENT.move_to_end(ident)
 
 def snapshot(db):
@@ -88,8 +190,17 @@ def snapshot(db):
     cutoff=now//HOUR*HOUR-31*86400
     since=db.execute("SELECT val FROM meta WHERE key='since'").fetchone()[0]
     query="SELECT CASE WHEN at < ? THEN (at/3600)*3600 ELSE at END AS span,model,"+",".join('SUM('+k+')' for k in FIELDS)+" FROM (SELECT * FROM series UNION ALL SELECT * FROM history) WHERE at>=? GROUP BY span,model HAVING SUM(calls)>0 ORDER BY span,model"
+    db.execute("BEGIN")
+    with db:
+        estimates = list(db.execute("""SELECT CASE WHEN at < ? THEN (at/3600)*3600 ELSE at END AS span,
+                    model,SUM(calls),SUM(usd) FROM estimates WHERE at>=? AND calls>0 GROUP BY span,model""",
+                    (now-7200,cutoff)))
+        rows = list(db.execute(query,(now-7200,cutoff)))
+    models = {row[1] for row in rows}
+    pricing = dict(sources={k:v['updated'] for k,v in CATALOG.items()},
+                   rates={m:r for m in models if (r:=price_for(m))})
     data=dict(version=1,updated=now,since=since,connected=ONLINE.is_set(),
-              fields=['at','model']+FIELDS,rows=list(db.execute(query,(now-7200,cutoff))))
+              fields=['at','model']+FIELDS,rows=rows,estimates=estimates,pricing=pricing)
     tmp=None
     try:
         with tempfile.NamedTemporaryFile('w',dir=OUT.parent,delete=False) as fp:
@@ -108,9 +219,10 @@ def publish():
         try:
             if time.time()-last_trim>3600:
                 with db:
-                    for table in ('series','history'):
+                    for table in ('series','history','estimates'):
                         db.execute("DELETE FROM "+table+" WHERE at<?",(int(time.time())-32*86400,))
                 last_trim=time.time()
+            reload_prices(db)
             snapshot(db)
         except Exception as exc: print("Snapshot failed",type(exc).__name__,flush=True)
         time.sleep(15)
@@ -164,6 +276,7 @@ def main():
             db.executemany("INSERT INTO history VALUES(?,?,?,?,0,0,0,0,0,0,0,0)",rows)
         print("Backfilled",sum(r[2] for r in rows),"requests in",len(rows),"buckets")
         return
+    reload_prices(db,initial=True)
     password=os.environ.pop("MANAGEMENT_PASSWORD").encode()
     threading.Thread(target=publish,daemon=True).start()
     while True:

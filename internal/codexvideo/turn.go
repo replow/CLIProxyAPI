@@ -45,7 +45,7 @@ func Reference(body []byte) (string, bool, error) {
 		}
 	}
 	var id string
-	unsupported := errors.New("expected one server video_read tool and one uploaded video in a non-streaming user message with text")
+	unsupported := errors.New("expected one server video_read tool and one uploaded video in a user message with text")
 	invalid := false
 	for _, m := range root.Get("input").Array() {
 		kind := m.Get("type").String()
@@ -72,7 +72,7 @@ func Reference(body []byte) (string, bool, error) {
 	if !matched {
 		return "", false, nil
 	}
-	if invalid || id == "" || len(tools) != 1 || tools[0].Get("type").String() != "video_read" || tools[0].Get("execution").String() != "server" || root.Get("stream").Bool() || root.Get("previous_response_id").String() != "" || root.Get("tool_choice").Exists() || !ojson.ValidBytes(body) {
+	if invalid || id == "" || len(tools) != 1 || tools[0].Get("type").String() != "video_read" || tools[0].Get("execution").String() != "server" || (root.Get("stream").Exists() && root.Get("stream").Type != ojson.True && root.Get("stream").Type != ojson.False) || root.Get("previous_response_id").String() != "" || root.Get("tool_choice").Exists() || !ojson.ValidBytes(body) {
 		return "", true, unsupported
 	}
 	return id, true, nil
@@ -132,6 +132,9 @@ func (t *Turn) Prepare(ctx context.Context, doc *ojson.Doc) error {
 			return videoFailure(ctx, err)
 		}
 		t.ref = ref
+		if sink := StreamFrom(ctx); sink != nil {
+			sink.Ready()
+		}
 	}
 	return nil
 }
@@ -253,6 +256,9 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 			return nil, videoFailure(ctx, errView)
 		}
 		reads = append(reads, map[string]any{"type": "video_read_call", "id": "vrc_" + callID, "call_id": callID, "status": "completed", "execution": "server", "start_seconds": start, "end_seconds": end, "modalities": []string{"frames"}, "frames": map[string]any{"fps": fps}})
+		if sink := StreamFrom(ctx); sink != nil {
+			sink.Read(reads[len(reads)-1])
+		}
 		// Replay the round in order like Codex CLI does with store=false:
 		// without upstream item ids, keeping reasoning only when it carries
 		// encrypted_content that the next round can use.
